@@ -1,0 +1,169 @@
+//@version=5
+indicator("Seasonality Z-Score", shorttitle="Seasonality", overlay=false, max_bars_back=5000, max_lines_count=100, max_labels_count=100)
+
+// ─── INPUTS ───────────────────────────────────────────────
+i_years  = input.int(20, "Lookback Years", minval=2, maxval=50)
+i_smooth = input.int(21, "Smoothing Days",  minval=1, maxval=100)
+
+// ─── CALENDAR ─────────────────────────────────────────────
+f_isLeap(y) => (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0)
+
+f_dim(m, y) =>
+    switch m
+        1  => 31
+        2  => f_isLeap(y) ? 29 : 28
+        3  => 31
+        4  => 30
+        5  => 31
+        6  => 30
+        7  => 31
+        8  => 31
+        9  => 30
+        10 => 31
+        11 => 30
+        12 => 31
+        => 30
+
+f_doy(m, d, y) =>
+    t = 0
+    for mo = 1 to m - 1
+        t += f_dim(mo, y)
+    t + d
+
+// ─── BAR INFO ─────────────────────────────────────────────
+bYr  = year(time)
+bMo  = month(time)
+bDom = dayofmonth(time)
+bDoy = f_doy(bMo, bDom, bYr)
+ANCHOR = year(timenow) - 1
+
+// ─── LOG RETURN ───────────────────────────────────────────
+logRet = close[1] > 0 ? math.log(close / close[1]) * 100.0 : float(na)
+
+// ─── ACCUMULATE RETURNS BY DOY ────────────────────────────
+var float[] S = array.new_float(368, 0.0)
+var int[]   N = array.new_int(368, 0)
+var bool done = false
+
+if bYr >= (ANCHOR - i_years) and bYr < ANCHOR
+    if bDoy >= 1 and bDoy <= 367 and not na(logRet)
+        array.set(S, bDoy, array.get(S, bDoy) + logRet)
+        array.set(N, bDoy, array.get(N, bDoy) + 1)
+
+// ─── BUILD CUMULATIVE CURVE + Z-SCORE ─────────────────────
+var float[] Z = array.new_float(368, 0.0)   // default 0 so pane never collapses
+
+isAY = bYr == ANCHOR
+
+if isAY and not done
+    done := true
+    float cum = 0.0
+    float[] C = array.new_float(368, 0.0)
+    for d = 1 to 367
+        n = array.get(N, d)
+        r = n > 0 ? array.get(S, d) / n : 0.0
+        cum += r
+        array.set(C, d, cum)
+
+    float sm = 0.0
+    float sm2 = 0.0
+    for d = 1 to 367
+        v = array.get(C, d)
+        sm  += v
+        sm2 += v * v
+
+    mu  = sm / 367.0
+    sig = math.sqrt(math.max(sm2 / 367.0 - mu * mu, 1e-10))
+
+    for d = 1 to 367
+        v = array.get(C, d)
+        array.set(Z, d, (v - mu) / sig)
+
+// ─── LOOKUP Z-SCORE ───────────────────────────────────────
+// KEY FIX: always output a number — use 0 outside anchor year
+// This prevents Pine from collapsing the pane scale to the price axis
+float rawZ = 0.0
+if isAY and bDoy >= 1 and bDoy <= 367
+    rawZ := array.get(Z, bDoy)
+
+// ─── MANUAL EMA ───────────────────────────────────────────
+var float ema = na
+float smZ = 0.0
+if isAY
+    k   = 2.0 / (i_smooth + 1)
+    ema := na(ema) ? rawZ : ema + k * (rawZ - ema)
+    smZ := ema
+else
+    ema := na
+    smZ := 0.0
+
+// ─── PLOTS — always emit a number, never na ───────────────
+// Mask non-anchor bars visually using color transparency
+inAnchor = isAY
+
+hline( 0,  "Zero", color=color.new(color.gray, 40), linestyle=hline.style_dotted, linewidth=1)
+hline( 1,  "+1σ",  color=color.new(color.gray, 65), linestyle=hline.style_dashed,  linewidth=1)
+hline(-1,  "-1σ",  color=color.new(color.gray, 65), linestyle=hline.style_dashed,  linewidth=1)
+hline( 2,  "+2σ",  color=color.new(color.gray, 80), linestyle=hline.style_dashed,  linewidth=1)
+hline(-2,  "-2σ",  color=color.new(color.gray, 80), linestyle=hline.style_dashed,  linewidth=1)
+
+// Smoothed curve — colored teal/red, hidden outside anchor year
+smoothCol = inAnchor ? (smZ >= 0 ? color.new(#00897b, 0) : color.new(#e53935, 0)) : color.new(color.white, 100)
+plot(smZ, "Smoothed", color=smoothCol, linewidth=2, style=plot.style_line)
+
+// Raw Z ghost — only visible in anchor year
+rawCol = inAnchor ? color.new(color.gray, 60) : color.new(color.white, 100)
+plot(rawZ, "Raw Z", color=rawCol, linewidth=1, style=plot.style_line)
+
+// ─── CALENDAR FLAGS ───────────────────────────────────────
+isMS  = isAY and bMo != month(time[1])
+isYE  = isAY and bMo == 12 and bDom == 31
+isYE  := isYE or (isAY and bMo == 12 and bDom >= 28 and (na(time[1]) or year(time[1]) > ANCHOR))
+isTLY = isAY and bMo == month(timenow) and bDom == dayofmonth(timenow)
+
+// ─── VERTICAL LINES + LABELS ──────────────────────────────
+T =  2.8
+B = -2.8
+
+f_mname(m) =>
+    switch m
+        1  => "Jan"
+        2  => "Feb"
+        3  => "Mar"
+        4  => "Apr"
+        5  => "May"
+        6  => "Jun"
+        7  => "Jul"
+        8  => "Aug"
+        9  => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        12 => "Dec"
+        => ""
+
+if isMS and barstate.isconfirmed
+    line.new(bar_index, T, bar_index, B,
+         xloc=xloc.bar_index, color=color.new(color.gray, 50),
+         style=line.style_dotted, width=1)
+    label.new(bar_index, B - 0.15,
+         text=f_mname(bMo), xloc=xloc.bar_index, yloc=yloc.price,
+         color=color.new(color.white, 100), textcolor=color.gray,
+         style=label.style_none, size=size.small)
+
+if isYE and barstate.isconfirmed
+    line.new(bar_index, T, bar_index, B,
+         xloc=xloc.bar_index, color=color.black,
+         style=line.style_solid, width=3)
+    label.new(bar_index, T - 0.15,
+         text="Dec 31", xloc=xloc.bar_index, yloc=yloc.price,
+         color=color.new(color.white, 100), textcolor=color.black,
+         style=label.style_none, size=size.small)
+
+if isTLY and barstate.isconfirmed
+    line.new(bar_index, T, bar_index, B,
+         xloc=xloc.bar_index, color=color.rgb(0, 150, 60),
+         style=line.style_dashed, width=2)
+    label.new(bar_index, T * 0.7,
+         text="▼ Today −1yr", xloc=xloc.bar_index, yloc=yloc.price,
+         color=color.new(color.white, 100), textcolor=color.rgb(0, 150, 60),
+         style=label.style_none, size=size.small)
